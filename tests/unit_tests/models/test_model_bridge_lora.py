@@ -2740,6 +2740,37 @@ def test_merge_grouped_export_adapter_weights_fused_gate_up_at_expert_tp(monkeyp
     torch.testing.assert_close(updated["model.layers.0.mlp.experts.gate_up_proj"], torch.cat([gate, up]) @ linear_in)
 
 
+def test_merge_grouped_export_adapter_weights_merges_each_ep_ranks_expert(monkeypatch):
+    """At EP 2 the grouped base holds this local expert from each EP rank, and each takes its own adapter."""
+    bridge = DummyBridge()
+    task = WeightConversionTask(
+        param_name="decoder.layers.0.mlp.experts.linear_fc2.to_wrap.weight1",
+        global_param_name="decoder.layers.0.mlp.experts.linear_fc2.to_wrap.weight1",
+        mapping=Mock(),
+    )
+    # Local expert 1 of 2 per rank: global experts 1 (EP rank 0) and 3 (EP rank 1), stacked by the EP gather.
+    converted = {"hf.experts.down_proj": torch.zeros(2, 2, 2)}
+    local_adapters = torch.stack([torch.zeros(2, 2), torch.eye(2)])
+    adapter_weight = AdapterWeight(
+        global_base_prefix="decoder.layers.0.mlp.experts.linear_fc2",
+        adapter_key=None,
+        alpha=1,
+        dim=1,
+        linear_in_weight=MegatronWeightTuple("in", local_adapters, vp_stage=0),
+        linear_out_weight=MegatronWeightTuple("out", local_adapters.clone(), vp_stage=0),
+    )
+    monkeypatch.setattr(
+        "megatron.bridge.models.conversion.peft_bridge.parallel_state.get_expert_model_parallel_world_size",
+        lambda: 2,
+    )
+    # This rank's adapters, then EP rank 1's.
+    monkeypatch.setattr(bridge, "_gather_expert_adapter_weight", lambda weight: [weight, 3 * weight])
+
+    updated = bridge._merge_grouped_export_adapter_weights(task, converted, [adapter_weight], num_moe_experts=4)
+
+    torch.testing.assert_close(updated["hf.experts.down_proj"], torch.stack([torch.eye(2), 9 * torch.eye(2)]))
+
+
 def test_merge_grouped_export_adapter_weights_raises_for_canonical_adapters():
     bridge = DummyBridge()
 

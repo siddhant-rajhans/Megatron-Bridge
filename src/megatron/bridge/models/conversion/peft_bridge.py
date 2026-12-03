@@ -1562,7 +1562,9 @@ class MegatronPeftBridge:
         Grouped expert mappings bypass the standard export path and therefore
         never reach `_merge_lora_adapter_weights`. Merge the current expert's
         adapter slice into its per-expert tensor before the grouped export code
-        stacks all experts back together.
+        stacks all experts back together. With expert parallel > 1 that tensor
+        holds this local expert from every EP rank (``[ep_size, ...]``, as
+        ``_accumulate_grouped_export`` splits it), and each gets its own adapter.
         """
 
         if not converted_weights_dict or not adapter_weights:
@@ -1588,38 +1590,50 @@ class MegatronPeftBridge:
         expert_linear_in_gathered = self._gather_expert_adapter_weight(linear_in_weight)
         expert_linear_out_gathered = self._gather_expert_adapter_weight(linear_out_weight)
 
-        current_linear_in_weight = self._select_expert_adapter_weight(
-            linear_in_weight,
-            expert_linear_in_gathered,
-            expert_idx,
-            num_moe_experts,
-        )
-        current_linear_out_weight = self._select_expert_adapter_weight(
-            linear_out_weight,
-            expert_linear_out_gathered,
-            expert_idx,
-            num_moe_experts,
-        )
-        if (
+        # The fused base holds each expert's gate rows, then its up rows, while B gathered over
+        # expert TP holds one [gate shard; up shard] block per rank. (A shared-outer adapter,
+        # one side 2D, builds its per-expert B at full width, already in gate/up order.)
+        reorder_gate_up = (
             isinstance(task.mapping, FusedGatedExpertMapping)
             and linear_in_weight.ndim == linear_out_weight.ndim
             and _expert_tp_size() > 1
-        ):
-            # The fused base holds the expert's gate rows, then its up rows, while B gathered over
-            # expert TP holds one [gate shard; up shard] block per rank. (A shared-outer adapter,
-            # one side 2D, builds its per-expert B at full width, already in gate/up order.)
-            current_linear_out_weight = torch.cat(
-                self._split_fused_fc1_linear_out_weight(current_linear_out_weight, is_expert=True), dim=0
-            )
+        )
 
-        for hf_name, base_weight in list(converted_weights_dict.items()):
-            converted_weights_dict[hf_name] = self._merge_single_adapter_weight(
+        def merge(base_weight: torch.Tensor, expert: int) -> torch.Tensor:
+            current_linear_in_weight = self._select_expert_adapter_weight(
+                linear_in_weight,
+                expert_linear_in_gathered,
+                expert,
+                num_moe_experts,
+            )
+            current_linear_out_weight = self._select_expert_adapter_weight(
+                linear_out_weight,
+                expert_linear_out_gathered,
+                expert,
+                num_moe_experts,
+            )
+            if reorder_gate_up:
+                current_linear_out_weight = torch.cat(
+                    self._split_fused_fc1_linear_out_weight(current_linear_out_weight, is_expert=True), dim=0
+                )
+            return self._merge_single_adapter_weight(
                 base_weight,
                 adapter_weight.alpha,
                 adapter_weight.dim,
                 current_linear_in_weight,
                 current_linear_out_weight,
             )
+
+        ep_size = 1 if expert_linear_out_gathered is None else len(expert_linear_out_gathered)
+        experts_per_rank = num_moe_experts // ep_size
+        for hf_name, base_weight in list(converted_weights_dict.items()):
+            if ep_size > 1 and base_weight.ndim > 0 and base_weight.shape[0] == ep_size:
+                local_expert_idx = expert_idx % experts_per_rank
+                converted_weights_dict[hf_name] = torch.stack(
+                    [merge(base_weight[rank], local_expert_idx + rank * experts_per_rank) for rank in range(ep_size)]
+                )
+            else:
+                converted_weights_dict[hf_name] = merge(base_weight, expert_idx)
 
         return converted_weights_dict
 
